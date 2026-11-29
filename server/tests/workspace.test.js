@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import request from 'supertest';
 
 // In-memory test repositories
@@ -10,6 +10,17 @@ let listWorkspacesFailureError = null;
 let getWorkspaceFailureError = null;
 let addMemberFailureError = null;
 let bypassDuplicateCheckUserId = null;
+let memberMutationFailureError = null;
+let simulateConcurrentRoleChangeOnUpdate = null;
+let simulateConcurrentRoleChangeOnDelete = null;
+
+const matchesRoleFilter = (role, filter) => {
+  if (filter === undefined) return true;
+  if (typeof filter === 'string') return role === filter;
+  if (filter?.in) return filter.in.includes(role);
+  if (filter?.not !== undefined) return role !== filter.not;
+  return true;
+};
 
 const findMockUser = ({ where, select }) => {
   const user = mockUsers.find((u) => {
@@ -83,6 +94,9 @@ const createTxClient = () => ({
       if (addMemberFailureError) {
         throw addMemberFailureError;
       }
+      if (memberMutationFailureError) {
+        throw memberMutationFailureError;
+      }
 
       const composite = where?.workspace_id_user_id;
       if (!composite) return null;
@@ -103,7 +117,67 @@ const createTxClient = () => ({
       if (select?.user_id) result.user_id = membership.user_id;
       if (select?.role) result.role = membership.role;
       if (select?.joined_at) result.joined_at = membership.joined_at;
+      if (select?.users) {
+        const user = mockUsers.find((u) => u.id === membership.user_id);
+        if (user) {
+          const uSelect = select.users.select || {};
+          const uResult = {};
+          if (uSelect.id) uResult.id = user.id;
+          if (uSelect.full_name) uResult.full_name = user.full_name;
+          if (uSelect.email) uResult.email = user.email;
+          if (uSelect.password_hash) uResult.password_hash = user.password_hash;
+          result.users = uResult;
+        }
+      }
       return result;
+    }),
+    updateMany: vi.fn(async ({ where, data }) => {
+      if (memberMutationFailureError) {
+        throw memberMutationFailureError;
+      }
+
+      if (simulateConcurrentRoleChangeOnUpdate) {
+        const { userId, newRole } = simulateConcurrentRoleChangeOnUpdate;
+        simulateConcurrentRoleChangeOnUpdate = null;
+        const row = mockWorkspaceMembers.find(
+          (m) => m.workspace_id === where.workspace_id && m.user_id === userId
+        );
+        if (row) row.role = newRole;
+      }
+
+      let count = 0;
+      for (const m of mockWorkspaceMembers) {
+        if (where?.workspace_id && m.workspace_id !== where.workspace_id) continue;
+        if (where?.user_id && m.user_id !== where.user_id) continue;
+        if (!matchesRoleFilter(m.role, where?.role)) continue;
+        if (data?.role !== undefined) m.role = data.role;
+        count += 1;
+      }
+      return { count };
+    }),
+    deleteMany: vi.fn(async ({ where }) => {
+      if (memberMutationFailureError) {
+        throw memberMutationFailureError;
+      }
+
+      if (simulateConcurrentRoleChangeOnDelete) {
+        const { userId, newRole } = simulateConcurrentRoleChangeOnDelete;
+        simulateConcurrentRoleChangeOnDelete = null;
+        const row = mockWorkspaceMembers.find(
+          (m) => m.workspace_id === where.workspace_id && m.user_id === userId
+        );
+        if (row) row.role = newRole;
+      }
+
+      const initialLength = mockWorkspaceMembers.length;
+      mockWorkspaceMembers = mockWorkspaceMembers.filter((m) => {
+        const matches =
+          (!where?.workspace_id || m.workspace_id === where.workspace_id) &&
+          (!where?.user_id || m.user_id === where.user_id) &&
+          matchesRoleFilter(m.role, where?.role);
+        return !matches;
+      });
+      return { count: initialLength - mockWorkspaceMembers.length };
     }),
     create: vi.fn(async ({ data, select }) => {
       if (membershipFailureError) {
@@ -265,10 +339,10 @@ vi.mock('../src/config/prisma.js', () => ({
         });
       }),
     },
-    $transaction: vi.fn(async (callback) => {
+    $transaction: vi.fn(async (callback, _options) => {
       // Snapshot state to simulate database rollback if transaction fails
-      const workspacesSnapshot = [...mockWorkspaces];
-      const membersSnapshot = [...mockWorkspaceMembers];
+      const workspacesSnapshot = mockWorkspaces.map((w) => ({ ...w }));
+      const membersSnapshot = mockWorkspaceMembers.map((m) => ({ ...m }));
 
       try {
         const tx = createTxClient();
@@ -480,28 +554,30 @@ describe('POST /api/workspaces', () => {
   describe('Transaction failure and error handling', () => {
     it('should roll back workspace creation and return sanitized 500 error when membership creation fails', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      membershipFailureError = new Error(
-        'PostgreSQL deadlock detected on relation "workspace_members" in schema "public"'
-      );
+      try {
+        membershipFailureError = new Error(
+          'PostgreSQL deadlock detected on relation "workspace_members" in schema "public"'
+        );
 
-      const response = await authenticatedAgent
-        .post('/api/workspaces')
-        .set('Origin', 'http://localhost:5173')
-        .send({ name: 'Rollback Team', description: 'Should not persist' });
+        const response = await authenticatedAgent
+          .post('/api/workspaces')
+          .set('Origin', 'http://localhost:5173')
+          .send({ name: 'Rollback Team', description: 'Should not persist' });
 
-      expect(response.status).toBe(500);
-      expect(response.body.status).toBe('error');
-      expect(response.body.message).toBe('Unable to create workspace. Please try again later.');
-      // Ensure internal DB error details are never leaked in response message
-      expect(response.body.message).not.toMatch(/PostgreSQL|deadlock|workspace_members/i);
+        expect(response.status).toBe(500);
+        expect(response.body.status).toBe('error');
+        expect(response.body.message).toBe('Unable to create workspace. Please try again later.');
+        // Ensure internal DB error details are never leaked in response message
+        expect(response.body.message).not.toMatch(/PostgreSQL|deadlock|workspace_members/i);
 
-      // Verify transaction rolled back completely
-      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
-      expect(mockWorkspaces).toHaveLength(0);
-      expect(mockWorkspaceMembers).toHaveLength(0);
-      expect(errorSpy).toHaveBeenCalled();
-
-      errorSpy.mockRestore();
+        // Verify transaction rolled back completely
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(mockWorkspaces).toHaveLength(0);
+        expect(mockWorkspaceMembers).toHaveLength(0);
+        expect(errorSpy).toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
   });
 });
@@ -656,19 +732,21 @@ describe('GET /api/workspaces', () => {
 
   it('should return a sanitized 500 error without leaking internal database details when query fails', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    listWorkspacesFailureError = new Error(
-      'ECONNREFUSED: PostgreSQL relation "workspace_members" failed at pg_pool'
-    );
+    try {
+      listWorkspacesFailureError = new Error(
+        'ECONNREFUSED: PostgreSQL relation "workspace_members" failed at pg_pool'
+      );
 
-    const response = await aliceAgent.get('/api/workspaces');
+      const response = await aliceAgent.get('/api/workspaces');
 
-    expect(response.status).toBe(500);
-    expect(response.body.status).toBe('error');
-    expect(response.body.message).toBe('Unable to retrieve workspaces. Please try again later.');
-    expect(response.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspace_members|pg_pool/i);
-    expect(errorSpy).toHaveBeenCalled();
-
-    errorSpy.mockRestore();
+      expect(response.status).toBe(500);
+      expect(response.body.status).toBe('error');
+      expect(response.body.message).toBe('Unable to retrieve workspaces. Please try again later.');
+      expect(response.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspace_members|pg_pool/i);
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
 
@@ -843,19 +921,21 @@ describe('GET /api/workspaces/:workspaceId', () => {
 
   it('should return a sanitized 500 error without leaking internal database details when query fails', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    getWorkspaceFailureError = new Error(
-      'ECONNREFUSED: PostgreSQL relation "workspaces" failed at pg_pool'
-    );
+    try {
+      getWorkspaceFailureError = new Error(
+        'ECONNREFUSED: PostgreSQL relation "workspaces" failed at pg_pool'
+      );
 
-    const response = await aliceAgent.get(`/api/workspaces/${workspaceId}`);
+      const response = await aliceAgent.get(`/api/workspaces/${workspaceId}`);
 
-    expect(response.status).toBe(500);
-    expect(response.body.status).toBe('error');
-    expect(response.body.message).toBe('Unable to retrieve workspace. Please try again later.');
-    expect(response.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspaces|pg_pool/i);
-    expect(errorSpy).toHaveBeenCalled();
-
-    errorSpy.mockRestore();
+      expect(response.status).toBe(500);
+      expect(response.body.status).toBe('error');
+      expect(response.body.message).toBe('Unable to retrieve workspace. Please try again later.');
+      expect(response.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspaces|pg_pool/i);
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
 
@@ -1128,22 +1208,690 @@ describe('POST /api/workspaces/:workspaceId/members', () => {
 
     it('should return a sanitized 500 error without leaking internal database details on unexpected failure', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      addMemberFailureError = new Error(
-        'ECONNREFUSED: PostgreSQL relation "workspace_members" constraint failure'
-      );
+      try {
+        addMemberFailureError = new Error(
+          'ECONNREFUSED: PostgreSQL relation "workspace_members" constraint failure'
+        );
 
-      const response = await aliceAgent
-        .post(`/api/workspaces/${workspaceId}/members`)
+        const response = await aliceAgent
+          .post(`/api/workspaces/${workspaceId}/members`)
+          .set('Origin', 'http://localhost:5173')
+          .send({ email: charlieUser.email });
+
+        expect(response.status).toBe(500);
+        expect(response.body.status).toBe('error');
+        expect(response.body.message).toBe('Unable to add workspace member. Please try again later.');
+        expect(response.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspace_members/i);
+        expect(errorSpy).toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+});
+
+describe('PATCH /api/workspaces/:workspaceId/members/:userId/role', () => {
+  let registeredUsersSnapshot = [];
+  let ownerAgent;
+  let ownerUser;
+  let adminAgent;
+  let adminUser;
+  let memberAgent;
+  let memberUser;
+  let outsiderAgent;
+  let outsiderUser;
+  let workspaceId;
+
+  beforeAll(async () => {
+    mockUsers = [];
+    mockWorkspaces = [];
+    mockWorkspaceMembers = [];
+
+    const registerActor = async (fullName, email) => {
+      const agent = request.agent(app);
+      const res = await agent
+        .post('/api/auth/register')
         .set('Origin', 'http://localhost:5173')
-        .send({ email: charlieUser.email });
+        .send({ fullName, email, password: 'StrongPassword123!' });
+      return { agent, user: res.body.data.user };
+    };
 
-      expect(response.status).toBe(500);
-      expect(response.body.status).toBe('error');
-      expect(response.body.message).toBe('Unable to add workspace member. Please try again later.');
-      expect(response.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspace_members/i);
-      expect(errorSpy).toHaveBeenCalled();
+    ({ agent: ownerAgent, user: ownerUser } = await registerActor(
+      'Alice Owner',
+      'alice.role@example.com'
+    ));
+    ({ agent: adminAgent, user: adminUser } = await registerActor(
+      'Bob Admin',
+      'bob.role@example.com'
+    ));
+    ({ agent: memberAgent, user: memberUser } = await registerActor(
+      'Charlie Member',
+      'charlie.role@example.com'
+    ));
+    ({ agent: outsiderAgent, user: outsiderUser } = await registerActor(
+      'Dana Outsider',
+      'dana.role@example.com'
+    ));
 
-      errorSpy.mockRestore();
+    registeredUsersSnapshot = mockUsers.map((u) => ({ ...u }));
+  });
+
+  beforeEach(async () => {
+    mockUsers = registeredUsersSnapshot.map((u) => ({ ...u }));
+    mockWorkspaces = [];
+    mockWorkspaceMembers = [];
+    membershipFailureError = null;
+    listWorkspacesFailureError = null;
+    getWorkspaceFailureError = null;
+    addMemberFailureError = null;
+    bypassDuplicateCheckUserId = null;
+    memberMutationFailureError = null;
+    simulateConcurrentRoleChangeOnUpdate = null;
+    simulateConcurrentRoleChangeOnDelete = null;
+    vi.clearAllMocks();
+
+    const wsRes = await ownerAgent
+      .post('/api/workspaces')
+      .set('Origin', 'http://localhost:5173')
+      .send({ name: 'Role Management Workspace' });
+    workspaceId = wsRes.body.data.workspace.id;
+
+    mockWorkspaceMembers.push(
+      {
+        workspace_id: workspaceId,
+        user_id: adminUser.id,
+        role: 'admin',
+        joined_at: new Date('2026-11-28T10:00:00.000Z'),
+      },
+      {
+        workspace_id: workspaceId,
+        user_id: memberUser.id,
+        role: 'member',
+        joined_at: new Date('2026-11-28T10:05:00.000Z'),
+      }
+    );
+
+    vi.clearAllMocks();
+  });
+
+  describe('Authentication & CSRF', () => {
+    it('should reject unauthenticated requests with 401 Unauthorized', async () => {
+      const response = await request(app)
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+
+      expect(response.status).toBe(401);
+      expect(response.body.status).toBe('fail');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('should reject requests from untrusted origins with 403 Forbidden', async () => {
+      const response = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'https://malicious.example')
+        .send({ role: 'admin' });
+
+      expect(response.status).toBe(403);
+      expect(response.body.status).toBe('fail');
+      expect(response.body.message).toMatch(/CSRF verification failed/i);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Request validation', () => {
+    it('should reject missing role, owner role, or unknown role with 400 Bad Request', async () => {
+      const missingRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({});
+      expect(missingRes.status).toBe(400);
+      expect(missingRes.body.errors).toHaveProperty('role');
+
+      const ownerRoleRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'owner' });
+      expect(ownerRoleRes.status).toBe(400);
+      expect(ownerRoleRes.body.errors).toHaveProperty('role');
+
+      const unknownRoleRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'superadmin' });
+      expect(unknownRoleRes.status).toBe(400);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('should reject unexpected request body fields with 400 Bad Request', async () => {
+      const extraFieldRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin', user_id: ownerUser.id });
+
+      expect(extraFieldRes.status).toBe(400);
+      expect(extraFieldRes.body.message).toMatch(/Unrecognized key/i);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Role transitions & authorization', () => {
+    it('should allow owner to promote a regular member to admin within a Serializable transaction', async () => {
+      const response = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+
+      expect(response.status).toBe(200);
+      expect(response.body.status).toBe('success');
+      expect(response.body.message).toBe('Workspace member role updated successfully.');
+
+      const { member } = response.body.data;
+      expect(member).toMatchObject({
+        workspaceId,
+        userId: memberUser.id,
+        fullName: 'Charlie Member',
+        email: 'charlie.role@example.com',
+        role: 'admin',
+      });
+      expect(member.password_hash).toBeUndefined();
+      expect(member.password).toBeUndefined();
+
+      expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'Serializable',
+      });
+      expect(
+        mockWorkspaceMembers.find((m) => m.user_id === memberUser.id)?.role
+      ).toBe('admin');
+    });
+
+    it('should allow owner to demote an admin to regular member', async () => {
+      const response = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${adminUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'member' });
+
+      expect(response.status).toBe(200);
+      expect(response.body.data.member.role).toBe('member');
+      expect(
+        mockWorkspaceMembers.find((m) => m.user_id === adminUser.id)?.role
+      ).toBe('member');
+    });
+
+    it('should handle same-role updates idempotently with 200 OK', async () => {
+      const adminSameRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${adminUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+
+      expect(adminSameRes.status).toBe(200);
+      expect(adminSameRes.body.data.member.role).toBe('admin');
+
+      const memberSameRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'member' });
+
+      expect(memberSameRes.status).toBe(200);
+      expect(memberSameRes.body.data.member.role).toBe('member');
+    });
+
+    it('should prevent owner from changing the owner role (409 Conflict)', async () => {
+      const response = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${ownerUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+
+      expect(response.status).toBe(409);
+      expect(response.body.status).toBe('fail');
+      expect(response.body.message).toMatch(/owner role cannot be changed/i);
+      expect(
+        mockWorkspaceMembers.find((m) => m.user_id === ownerUser.id)?.role
+      ).toBe('owner');
+    });
+
+    it('should forbid workspace admins and regular members from changing roles (403 Forbidden)', async () => {
+      const adminAttempt = await adminAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+
+      expect(adminAttempt.status).toBe(403);
+      expect(adminAttempt.body.message).toBe('Only workspace owners can manage member roles.');
+
+      const memberAttempt = await memberAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${adminUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'member' });
+
+      expect(memberAttempt.status).toBe(403);
+      expect(
+        mockWorkspaceMembers.find((m) => m.user_id === memberUser.id)?.role
+      ).toBe('member');
+    });
+
+    it('should return 404 Not Found for non-members, unknown workspaces, unknown target users, and malformed IDs', async () => {
+      const nonMemberRes = await outsiderAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+      expect(nonMemberRes.status).toBe(404);
+      expect(nonMemberRes.body.message).toBe('Workspace not found.');
+
+      const unknownWsRes = await ownerAgent
+        .patch(`/api/workspaces/00000000-0000-0000-0000-000000000000/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+      expect(unknownWsRes.status).toBe(404);
+      expect(unknownWsRes.body.message).toBe('Workspace not found.');
+
+      const unknownTargetRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${outsiderUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+      expect(unknownTargetRes.status).toBe(404);
+      expect(unknownTargetRes.body.message).toBe('Workspace member not found.');
+
+      const p2023Err = new Error('Invalid UUID syntax');
+      p2023Err.code = 'P2023';
+      memberMutationFailureError = p2023Err;
+
+      const malformedRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/not-a-uuid/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+      expect(malformedRes.status).toBe(404);
+    });
+
+    it('should handle concurrent role conflicts (409), P2025 (404), and P2034 (409) safely', async () => {
+      // Target concurrently becomes 'owner' before conditional updateMany executes -> count === 0 -> 409
+      simulateConcurrentRoleChangeOnUpdate = { userId: memberUser.id, newRole: 'owner' };
+      const raceRes = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+      expect(raceRes.status).toBe(409);
+
+      // P2025 record missing during mutation -> 404
+      const p2025Err = new Error('Record to update not found');
+      p2025Err.code = 'P2025';
+      memberMutationFailureError = p2025Err;
+      const p2025Res = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+      expect(p2025Res.status).toBe(404);
+
+      // P2034 serialization conflict -> 409
+      const p2034Err = new Error('Transaction failed due to a write conflict');
+      p2034Err.code = 'P2034';
+      memberMutationFailureError = p2034Err;
+      const p2034Res = await ownerAgent
+        .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'admin' });
+      expect(p2034Res.status).toBe(409);
+    });
+
+    it('should return a sanitized 500 error on unexpected database failure', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        memberMutationFailureError = new Error(
+          'ECONNREFUSED: PostgreSQL relation "workspace_members" failed'
+        );
+
+        const response = await ownerAgent
+          .patch(`/api/workspaces/${workspaceId}/members/${memberUser.id}/role`)
+          .set('Origin', 'http://localhost:5173')
+          .send({ role: 'admin' });
+
+        expect(response.status).toBe(500);
+        expect(response.body.status).toBe('error');
+        expect(response.body.message).toBe('Unable to update member role. Please try again later.');
+        expect(response.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspace_members/i);
+        expect(errorSpy).toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+});
+
+describe('DELETE /api/workspaces/:workspaceId/members/:userId', () => {
+  let registeredUsersSnapshot = [];
+  let ownerAgent;
+  let ownerUser;
+  let adminOneAgent;
+  let adminOneUser;
+  let adminTwoUser;
+  let memberOneAgent;
+  let memberOneUser;
+  let memberTwoUser;
+  let outsiderAgent;
+  let outsiderUser;
+  let workspaceId;
+
+  beforeAll(async () => {
+    mockUsers = [];
+    mockWorkspaces = [];
+    mockWorkspaceMembers = [];
+
+    const registerActor = async (fullName, email) => {
+      const agent = request.agent(app);
+      const res = await agent
+        .post('/api/auth/register')
+        .set('Origin', 'http://localhost:5173')
+        .send({ fullName, email, password: 'StrongPassword123!' });
+      return { agent, user: res.body.data.user };
+    };
+
+    ({ agent: ownerAgent, user: ownerUser } = await registerActor(
+      'Alice Owner',
+      'alice.del@example.com'
+    ));
+    ({ agent: adminOneAgent, user: adminOneUser } = await registerActor(
+      'Bob AdminOne',
+      'bob.del@example.com'
+    ));
+    ({ user: adminTwoUser } = await registerActor(
+      'Eve AdminTwo',
+      'eve.del@example.com'
+    ));
+    ({ agent: memberOneAgent, user: memberOneUser } = await registerActor(
+      'Charlie MemberOne',
+      'charlie.del@example.com'
+    ));
+    ({ user: memberTwoUser } = await registerActor(
+      'Frank MemberTwo',
+      'frank.del@example.com'
+    ));
+    ({ agent: outsiderAgent, user: outsiderUser } = await registerActor(
+      'Dana Outsider',
+      'dana.del@example.com'
+    ));
+
+    registeredUsersSnapshot = mockUsers.map((u) => ({ ...u }));
+  });
+
+  beforeEach(async () => {
+    mockUsers = registeredUsersSnapshot.map((u) => ({ ...u }));
+    mockWorkspaces = [];
+    mockWorkspaceMembers = [];
+    membershipFailureError = null;
+    listWorkspacesFailureError = null;
+    getWorkspaceFailureError = null;
+    addMemberFailureError = null;
+    bypassDuplicateCheckUserId = null;
+    memberMutationFailureError = null;
+    simulateConcurrentRoleChangeOnUpdate = null;
+    simulateConcurrentRoleChangeOnDelete = null;
+    vi.clearAllMocks();
+
+    const wsRes = await ownerAgent
+      .post('/api/workspaces')
+      .set('Origin', 'http://localhost:5173')
+      .send({ name: 'Removal Policy Workspace' });
+    workspaceId = wsRes.body.data.workspace.id;
+
+    mockWorkspaceMembers.push(
+      {
+        workspace_id: workspaceId,
+        user_id: adminOneUser.id,
+        role: 'admin',
+        joined_at: new Date('2026-11-28T10:00:00.000Z'),
+      },
+      {
+        workspace_id: workspaceId,
+        user_id: adminTwoUser.id,
+        role: 'admin',
+        joined_at: new Date('2026-11-28T10:01:00.000Z'),
+      },
+      {
+        workspace_id: workspaceId,
+        user_id: memberOneUser.id,
+        role: 'member',
+        joined_at: new Date('2026-11-28T10:02:00.000Z'),
+      },
+      {
+        workspace_id: workspaceId,
+        user_id: memberTwoUser.id,
+        role: 'member',
+        joined_at: new Date('2026-11-28T10:03:00.000Z'),
+      }
+    );
+
+    vi.clearAllMocks();
+  });
+
+  describe('Authentication, CSRF & Body Validation', () => {
+    it('should reject unauthenticated requests with 401 Unauthorized', async () => {
+      const response = await request(app)
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(response.status).toBe(401);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('should reject requests from untrusted origins with 403 Forbidden', async () => {
+      const response = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'https://untrusted.example');
+
+      expect(response.status).toBe(403);
+      expect(response.body.message).toMatch(/CSRF verification failed/i);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('should reject unexpected body fields such as role or user_id with 400 Bad Request', async () => {
+      const response = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173')
+        .send({ role: 'owner', user_id: ownerUser.id });
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toMatch(/Unrecognized key/i);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Owner removal & protection permissions', () => {
+    it('should allow owner to remove a regular member and an admin', async () => {
+      const removeMemberRes = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(removeMemberRes.status).toBe(200);
+      expect(removeMemberRes.body.status).toBe('success');
+      expect(removeMemberRes.body.message).toBe('Workspace member removed successfully.');
+      expect(removeMemberRes.body.data).toEqual({
+        workspaceId,
+        userId: memberOneUser.id,
+      });
+
+      const removeAdminRes = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${adminOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(removeAdminRes.status).toBe(200);
+      expect(mockWorkspaceMembers.some((m) => m.user_id === memberOneUser.id)).toBe(false);
+      expect(mockWorkspaceMembers.some((m) => m.user_id === adminOneUser.id)).toBe(false);
+      expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'Serializable',
+      });
+    });
+
+    it('should reject owner trying to leave or remove themselves with 409 Conflict', async () => {
+      const response = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${ownerUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(response.status).toBe(409);
+      expect(response.body.status).toBe('fail');
+      expect(response.body.message).toBe('Workspace owner must transfer ownership before leaving.');
+      expect(mockWorkspaceMembers.some((m) => m.user_id === ownerUser.id)).toBe(true);
+    });
+  });
+
+  describe('Admin & member removal permissions', () => {
+    it('should allow admin to remove a regular member', async () => {
+      const response = await adminOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(response.status).toBe(200);
+      expect(response.body.message).toBe('Workspace member removed successfully.');
+      expect(mockWorkspaceMembers.some((m) => m.user_id === memberOneUser.id)).toBe(false);
+    });
+
+    it('should forbid admin from removing another admin or the owner (403 Forbidden)', async () => {
+      const removeOtherAdminRes = await adminOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${adminTwoUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(removeOtherAdminRes.status).toBe(403);
+      expect(removeOtherAdminRes.body.message).toBe('Admins cannot remove other admins.');
+      expect(mockWorkspaceMembers.some((m) => m.user_id === adminTwoUser.id)).toBe(true);
+
+      const removeOwnerRes = await adminOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${ownerUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(removeOwnerRes.status).toBe(403);
+      expect(removeOwnerRes.body.message).toBe('The workspace owner cannot be removed.');
+      expect(mockWorkspaceMembers.some((m) => m.user_id === ownerUser.id)).toBe(true);
+    });
+
+    it('should forbid a regular member from removing another member, admin, or owner (403 Forbidden)', async () => {
+      const removePeerRes = await memberOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberTwoUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+      expect(removePeerRes.status).toBe(403);
+
+      const removeAdminRes = await memberOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${adminOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+      expect(removeAdminRes.status).toBe(403);
+
+      const removeOwnerRes = await memberOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${ownerUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+      expect(removeOwnerRes.status).toBe(403);
+
+      expect(mockWorkspaceMembers).toHaveLength(5);
+    });
+  });
+
+  describe('Self-leave workflow', () => {
+    it('should allow a regular member to leave the workspace and revoke subsequent workspace access', async () => {
+      const leaveRes = await memberOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(leaveRes.status).toBe(200);
+      expect(leaveRes.body.status).toBe('success');
+      expect(leaveRes.body.message).toBe('You have left the workspace successfully.');
+      expect(mockWorkspaceMembers.some((m) => m.user_id === memberOneUser.id)).toBe(false);
+
+      // Member immediately loses access to the workspace while remaining logged in
+      const detailAfterLeave = await memberOneAgent.get(`/api/workspaces/${workspaceId}`);
+      expect(detailAfterLeave.status).toBe(404);
+
+      const meRes = await memberOneAgent.get('/api/auth/me');
+      expect(meRes.status).toBe(200);
+    });
+
+    it('should allow an admin to leave the workspace themselves', async () => {
+      const leaveRes = await adminOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${adminOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(leaveRes.status).toBe(200);
+      expect(leaveRes.body.message).toBe('You have left the workspace successfully.');
+      expect(mockWorkspaceMembers.some((m) => m.user_id === adminOneUser.id)).toBe(false);
+    });
+  });
+
+  describe('Missing resources, concurrency races, and sanitized errors', () => {
+    it('should return 404 for non-member requester, unknown workspace, unknown target, and malformed IDs', async () => {
+      const nonMemberRes = await outsiderAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+      expect(nonMemberRes.status).toBe(404);
+      expect(nonMemberRes.body.message).toBe('Workspace not found.');
+
+      const unknownWsRes = await ownerAgent
+        .delete(
+          `/api/workspaces/00000000-0000-0000-0000-000000000000/members/${memberOneUser.id}`
+        )
+        .set('Origin', 'http://localhost:5173');
+      expect(unknownWsRes.status).toBe(404);
+
+      const unknownTargetRes = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${outsiderUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+      expect(unknownTargetRes.status).toBe(404);
+      expect(unknownTargetRes.body.message).toBe('Workspace member not found.');
+
+      const p2023Err = new Error('Invalid UUID syntax');
+      p2023Err.code = 'P2023';
+      memberMutationFailureError = p2023Err;
+      const malformedRes = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/not-a-uuid`)
+        .set('Origin', 'http://localhost:5173');
+      expect(malformedRes.status).toBe(404);
+    });
+
+    it('should abort admin removal with 409 Conflict if target was concurrently promoted to admin', async () => {
+      simulateConcurrentRoleChangeOnDelete = { userId: memberOneUser.id, newRole: 'admin' };
+
+      const response = await adminOneAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+
+      expect(response.status).toBe(409);
+      expect(response.body.status).toBe('fail');
+      // Target member must still be present because the transaction rolled back
+      expect(mockWorkspaceMembers.some((m) => m.user_id === memberOneUser.id)).toBe(true);
+    });
+
+    it('should map P2025 to 404, P2034 to 409, and unexpected errors to sanitized 500', async () => {
+      const p2025Err = new Error('Record to delete not found');
+      p2025Err.code = 'P2025';
+      memberMutationFailureError = p2025Err;
+      const p2025Res = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+      expect(p2025Res.status).toBe(404);
+
+      const p2034Err = new Error('Transaction failed due to a write conflict');
+      p2034Err.code = 'P2034';
+      memberMutationFailureError = p2034Err;
+      const p2034Res = await ownerAgent
+        .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+        .set('Origin', 'http://localhost:5173');
+      expect(p2034Res.status).toBe(409);
+
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        memberMutationFailureError = new Error(
+          'ECONNREFUSED: PostgreSQL relation "workspace_members" delete error'
+        );
+
+        const errRes = await ownerAgent
+          .delete(`/api/workspaces/${workspaceId}/members/${memberOneUser.id}`)
+          .set('Origin', 'http://localhost:5173');
+
+        expect(errRes.status).toBe(500);
+        expect(errRes.body.status).toBe('error');
+        expect(errRes.body.message).toBe(
+          'Unable to remove workspace member. Please try again later.'
+        );
+        expect(errRes.body.message).not.toMatch(/ECONNREFUSED|PostgreSQL|workspace_members/i);
+        expect(errorSpy).toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
   });
 });

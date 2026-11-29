@@ -30,3 +30,19 @@ export const addWorkspaceMemberSchema = z.strictObject({
     .max(255, 'Email must not exceed 255 characters')
     .toLowerCase(),
 });
+
+/**
+ * Request body validation schema for updating a workspace member's role.
+ * Only 'admin' and 'member' are permitted; 'owner' and unexpected fields are rejected.
+ */
+export const updateWorkspaceMemberRoleSchema = z.strictObject({
+  role: z.enum(['admin', 'member'], {
+    message: "Role must be either 'admin' or 'member'",
+  }),
+});
+
+/**
+ * Request body validation schema for removing a member or leaving a workspace.
+ * Rejects any unexpected body fields (e.g. role, user_id) while permitting an omitted or empty body.
+ */
+export const removeWorkspaceMemberSchema = z.strictObject({}).optional().default({});

@@ -4,6 +4,8 @@ import {
   listMyWorkspaces,
   getWorkspaceById,
   addWorkspaceMember,
+  updateWorkspaceMemberRole,
+  removeWorkspaceMember,
 } from '../controllers/workspace.controller.js';
 import { requireAuth } from '../middleware/auth.middleware.js';
 import { csrfProtection } from '../middleware/csrfProtection.js';
@@ -11,6 +13,8 @@ import { validate } from '../middleware/validate.js';
 import {
   createWorkspaceSchema,
   addWorkspaceMemberSchema,
+  updateWorkspaceMemberRoleSchema,
+  removeWorkspaceMemberSchema,
 } from '../validators/workspace.validator.js';
 
 const router = Router();
@@ -31,6 +35,24 @@ router.post(
   requireAuth,
   validate(addWorkspaceMemberSchema),
   addWorkspaceMember
+);
+
+// Promote or demote a workspace member (Owner only, Authenticated + CSRF protected)
+router.patch(
+  '/:workspaceId/members/:userId/role',
+  csrfProtection,
+  requireAuth,
+  validate(updateWorkspaceMemberRoleSchema),
+  updateWorkspaceMemberRole
+);
+
+// Remove a workspace member or leave the workspace (Authenticated + CSRF protected)
+router.delete(
+  '/:workspaceId/members/:userId',
+  csrfProtection,
+  requireAuth,
+  validate(removeWorkspaceMemberSchema),
+  removeWorkspaceMember
 );
 
 export default router;
