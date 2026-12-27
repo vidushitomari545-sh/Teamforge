@@ -15,16 +15,18 @@ model users {
   workspace_members workspace_members[]
   workspaces        workspaces[]
   projects          projects[]
+  project_members   project_members[]
 }
 
 /// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
 model workspace_members {
-  workspace_id String     @db.Uuid
-  user_id      String     @db.Uuid
-  role         String     @default("member") @db.VarChar(20)
-  joined_at    DateTime   @default(now()) @db.Timestamptz(6)
-  users        users      @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  workspaces   workspaces @relation(fields: [workspace_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  workspace_id    String            @db.Uuid
+  user_id         String            @db.Uuid
+  role            String            @default("member") @db.VarChar(20)
+  joined_at       DateTime          @default(now()) @db.Timestamptz(6)
+  users           users             @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  workspaces      workspaces        @relation(fields: [workspace_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  project_members project_members[]
 
   @@id([workspace_id, user_id])
   @@index([user_id], map: "idx_workspace_members_user_id")
@@ -43,19 +45,36 @@ model workspaces {
 }
 
 model projects {
-  id              String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  workspace_id    String     @db.Uuid
-  name            String     @db.VarChar(120)
-  normalized_name String     @db.VarChar(120)
+  id              String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspace_id    String            @db.Uuid
+  name            String            @db.VarChar(120)
+  normalized_name String            @db.VarChar(120)
   description     String?
-  status          String     @default("active") @db.VarChar(20)
-  created_by      String     @db.Uuid
-  created_at      DateTime   @default(now()) @db.Timestamptz(6)
-  updated_at      DateTime   @default(now()) @updatedAt @db.Timestamptz(6)
-  workspaces      workspaces @relation(fields: [workspace_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  users           users      @relation(fields: [created_by], references: [id], onUpdate: NoAction)
+  status          String            @default("active") @db.VarChar(20)
+  access_mode     String            @default("all_members") @db.VarChar(20)
+  created_by      String            @db.Uuid
+  created_at      DateTime          @default(now()) @db.Timestamptz(6)
+  updated_at      DateTime          @default(now()) @updatedAt @db.Timestamptz(6)
+  workspaces      workspaces        @relation(fields: [workspace_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  users           users             @relation(fields: [created_by], references: [id], onUpdate: NoAction)
+  project_members project_members[]
 
+  @@unique([id, workspace_id], map: "uq_projects_id_workspace_id")
   @@unique([workspace_id, normalized_name], map: "uq_projects_workspace_id_normalized_name")
   @@index([workspace_id, status], map: "idx_projects_workspace_id_status")
   @@index([created_by], map: "idx_projects_created_by")
+}
+
+model project_members {
+  project_id        String            @db.Uuid
+  workspace_id      String            @db.Uuid
+  user_id           String            @db.Uuid
+  added_at          DateTime          @default(now()) @db.Timestamptz(6)
+  projects          projects          @relation(fields: [project_id, workspace_id], references: [id, workspace_id], onDelete: Cascade, onUpdate: NoAction)
+  workspace_members workspace_members @relation(fields: [workspace_id, user_id], references: [workspace_id, user_id], onDelete: Cascade, onUpdate: NoAction)
+  users             users             @relation(fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([project_id, user_id])
+  @@index([user_id], map: "idx_project_members_user_id")
+  @@index([workspace_id, user_id], map: "idx_project_members_workspace_id_user_id")
 }
